@@ -250,10 +250,15 @@ def reference_objective(model: nn.Module, batch: dict[str, Any], device, generat
     else:
         pooled = last.mean(dim=1)
     pooled = pooled / (pooled.norm(dim=-1, keepdim=True) + 1e-8)
+    # One direction per sample, not one per batch. ``E_r[G^T G] = J^T J`` needs
+    # independent draws, and with a shared ``r`` the cross terms
+    # ``sum_{i != j} G_i(r)^T G_j(r)`` do not vanish in expectation: they carry
+    # a cross-sample Jacobian product, which is not the quantity wanted. Costs
+    # nothing -- same forward, same backward.
     probe = torch.randn(
-        pooled.shape[-1], device=device, dtype=torch.float32, generator=generator
+        pooled.shape, device=device, dtype=torch.float32, generator=generator
     )
-    return (pooled.float() @ probe).sum()
+    return (pooled.float() * probe).sum()
 
 
 def _label_count(model: nn.Module) -> int:

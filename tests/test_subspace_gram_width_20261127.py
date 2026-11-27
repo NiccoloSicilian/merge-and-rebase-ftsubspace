@@ -104,9 +104,13 @@ class MicroBatchesEqualOneWideBatch(unittest.TestCase):
         for name, _ in self.matrices:
             torch.testing.assert_close(implicit[name], explicit[name])
 
-    def test_one_probe_direction_per_aggregated_batch(self) -> None:
-        # The rewind must hand every micro-batch the same r, as a single wide
-        # batch does; without it the aggregate mixes several directions.
+    def test_every_micro_batch_draws_its_own_probe(self) -> None:
+        # `E_r[G^T G] = J^T J` needs independent draws and its error falls as
+        # one over the root of their number, so aggregating must not share one
+        # direction across the batch. It did once: 32 micro-batches under a
+        # shared r cost a factor of 20 in probe diversity and pushed the
+        # selected generic energy below the ridge, where the data stops
+        # choosing the basis.
         seen: list[torch.Tensor] = []
 
         def probing(model, batch, device, generator=None):
@@ -122,11 +126,12 @@ class MicroBatchesEqualOneWideBatch(unittest.TestCase):
             generator=generator, objective=probing, micro_batches=4,
         )
         self.assertEqual(len(seen), 8)
-        for i in range(1, 4):
-            torch.testing.assert_close(seen[i], seen[0])
-        for i in range(5, 8):
-            torch.testing.assert_close(seen[i], seen[4])
-        self.assertFalse(torch.allclose(seen[0], seen[4]), "r non e cambiato fra i due termini")
+        for i in range(len(seen)):
+            for j in range(i + 1, len(seen)):
+                self.assertFalse(
+                    torch.allclose(seen[i], seen[j]),
+                    f"le sonde {i} e {j} coincidono",
+                )
 
 
 class HeadWarmUp(unittest.TestCase):
@@ -200,3 +205,43 @@ class CacheKeyCoversTheNewKnobs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProbeIsPerSample(unittest.TestCase):
+    """``reference_objective`` must give each sample in the batch its own ``r``.
+
+    With one direction per batch the Gram picks up
+    ``sum_{i != j} G_i(r)^T G_j(r)``, cross-sample Jacobian products that do
+    not vanish in expectation because the two factors share ``r``. Independent
+    draws kill them and multiply the probe count by the batch size, for the
+    same forward and backward.
+    """
+
+    def test_the_probe_has_one_direction_per_sample(self) -> None:
+        from merge_and_rebase.finetune import subspace_text as st
+
+        class _Hidden(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w = nn.Linear(5, 4, bias=False)
+
+            def forward(self, input_ids=None, attention_mask=None, **kwargs):
+                hidden = self.w(input_ids.float()).unsqueeze(1)
+                return type("Out", (), {"last_hidden_state": hidden, "hidden_states": None})()
+
+        torch.manual_seed(0)
+        model = _Hidden()
+        batch = {"input_ids": torch.randn(6, 5), "attention_mask": torch.ones(6, 1)}
+        generator = torch.Generator().manual_seed(3)
+        value = st.reference_objective(model, batch, torch.device("cpu"), generator)
+        self.assertEqual(value.shape, ())
+
+        # A shared direction would make the objective invariant to permuting
+        # the samples; per-sample directions must not be.
+        generator = torch.Generator().manual_seed(3)
+        shuffled = {k: v[torch.tensor([5, 4, 3, 2, 1, 0])] for k, v in batch.items()}
+        permuted = st.reference_objective(model, shuffled, torch.device("cpu"), generator)
+        self.assertFalse(
+            torch.isclose(value, permuted),
+            "l'obiettivo e invariante alla permutazione: r e condiviso",
+        )

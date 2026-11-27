@@ -190,9 +190,15 @@ def accumulate_grams(
     the memory of one. That matters because the width is not a free knob: at
     ``m=1`` with a loader batch of 4 the Gram keeps most of the per-sample
     variance, while vision's batch of 128 produces a mean-dominated estimate --
-    a different quantity, not a less noisy one. The reference probe draws one
-    ``r`` per *aggregated* batch, so every micro-batch sees the same direction,
-    as a single wide batch would.
+    a different quantity, not a less noisy one.
+
+    Every micro-batch draws its own probe direction, deliberately. Sharing one
+    ``r`` across the aggregate would reproduce a wide batch exactly, which is
+    what the task objective wants, but the reference term is a Hutchinson
+    estimate of ``J^T J`` whose error falls as one over the root of the number
+    of independent ``r``: aggregating 32 batches under a shared direction cost
+    a factor of 20 in probe diversity and drove the selected generic energy
+    below the ridge, where the choice of basis stops being made by the data.
 
     One caveat on magnitude: an objective that averages over its batch -- the
     task cross entropy does -- yields an accumulated gradient ``micro`` times
@@ -232,17 +238,12 @@ def accumulate_grams(
     micro = max(1, int(micro_batches))
     for index in range(batches):
         model.zero_grad(set_to_none=True)
-        # One probe direction per aggregated batch: rewinding the generator
-        # before each micro-batch reproduces what a single wide batch does.
-        state = None if generator is None else generator.get_state()
         for _ in range(micro):
             try:
                 batch = next(iterator)
             except StopIteration:
                 iterator = iter(loader)
                 batch = next(iterator)
-            if state is not None:
-                generator.set_state(state)
             if objective is not None:
                 loss = objective(model, batch, device, generator)
             else:
