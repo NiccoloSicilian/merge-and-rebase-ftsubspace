@@ -31,6 +31,7 @@ rather than merging them, so the head never enters a task vector.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -255,6 +256,16 @@ def reference_objective(model: nn.Module, batch: dict[str, Any], device, generat
     return (pooled.float() @ probe).sum()
 
 
+def _label_count(model: nn.Module) -> int:
+    """Classes the head emits, for the chance-level reference in the log."""
+
+    for name, parameter in head_parameters(model):
+        if parameter.dim() == 2 and "out_proj" in name:
+            return int(parameter.shape[0])
+    config = getattr(model, "config", None)
+    return int(getattr(config, "num_labels", 0) or 0)
+
+
 def warm_up_head(
     *,
     model: nn.Module,
@@ -288,8 +299,12 @@ def warm_up_head(
     was_training = model.training
     model.train()
     iterator = iter(loader)
-    first = last = float("nan")
+    # Windowed means, not single-batch losses. A batch of 4 on a binary task
+    # swings either side of chance (ln 2 = 0.693) purely on which examples it
+    # drew, so one reading says nothing and first-against-last says less.
     every = max(1, steps // 5)
+    window: list[float] = []
+    windows: list[float] = []
     for step in range(steps):
         try:
             batch = next(iterator)
@@ -300,14 +315,22 @@ def warm_up_head(
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
-        last = float(loss.detach())
-        if step == 0:
-            first = last
+        window.append(float(loss.detach()))
         if (step + 1) % every == 0:
-            log(f"head warm-up: {step + 1}/{steps} loss={last:.4f}")
+            mean = sum(window) / len(window)
+            windows.append(mean)
+            log(f"head warm-up: {step + 1}/{steps} loss={mean:.4f} (media su {len(window)})")
+            window = []
     model.zero_grad(set_to_none=True)
     model.train(was_training)
-    log(f"head warm-up: loss {first:.4f} -> {last:.4f} over {steps} steps")
+    if windows:
+        classes = _label_count(model)
+        chance = math.log(classes) if classes > 1 else float("nan")
+        verdict = "ok" if windows[-1] < windows[0] else "NESSUN MIGLIORAMENTO"
+        log(
+            f"head warm-up: loss {windows[0]:.4f} -> {windows[-1]:.4f} over "
+            f"{steps} steps [{verdict}]; a caso su {classes} classi = {chance:.4f}"
+        )
 
 
 # ── the reference corpus ───────────────────────────────────────────────────
