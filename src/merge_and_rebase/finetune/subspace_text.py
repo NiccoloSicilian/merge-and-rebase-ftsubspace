@@ -461,7 +461,7 @@ def prepare(
         lr=values["head_warmup_lr"], device=device, log=log,
     )
 
-    path = Path(values["cache_dir"] or (cache_root / "subspace_bases")) / sb.cache_key(
+    cache_key = str(sb.cache_key(
         model_name=model_tag,
         pretrained="hf",
         task=task,
@@ -477,7 +477,16 @@ def prepare(
         seed=seed,
         gram_batch_size=values["gram_batch_size"],
         head_warmup_steps=values["head_warmup_steps"],
-    )
+    ))
+    if not values["no_reference"]:
+        suffix = f"_mb{batch_size}"
+        cache_key = (
+            f"{cache_key[:-3]}{suffix}.pt"
+            if cache_key.endswith(".pt")
+            else f"{cache_key}{suffix}"
+        )
+    path = Path(values["cache_dir"] or (cache_root / "subspace_bases")) / cache_key
+
     bases = None if values["rebuild"] else sb.load_cached(path, matrices)
     if bases is not None:
         log(f"bases loaded from {path}")
@@ -525,17 +534,19 @@ def prepare(
             reference_outputs = {n: torch.eye(p.shape[0], device=device) for n, p in matrices}
             reference_batches = 0
         else:
+            reference_batches *= micro
             loader = reference_loader(values, tokenizer, batch_size, seed, log)
             log(
                 f"reference gradients: {reference_batches} Gram terms of "
-                f"{effective} samples = {reference_batches * effective} samples"
+                f"{batch_size} samples (micro_batches=1) = "
+                f"{reference_batches * batch_size} samples"
             )
             generator = torch.Generator(device=device).manual_seed(seed + 2)
-            reference_inputs, reference_outputs, _ = sb.accumulate_grams(
+            reference_inputs, reference_outputs, reference_batches = sb.accumulate_grams(
                 model=model, matrices=matrices, loader=loader,
                 batches=reference_batches, kind="reference", device=device,
                 generator=generator, log=log, objective=reference_objective,
-                micro_batches=micro,
+                micro_batches=1,
             )
 
         if not values["no_reference"]:
@@ -568,7 +579,9 @@ def prepare(
                 "delta": values["delta"], "one_sided": values["one_sided"],
                 "no_reference": values["no_reference"],
                 "task_batches": seen, "reference_batches": reference_batches,
-                "gram_batch_size": effective, "gram_samples": samples,
+                "gram_batch_size": effective,
+                "reference_gram_batch_size": batch_size,
+                "gram_samples": samples,
                 "head_warmup_steps": values["head_warmup_steps"],
                 "reference_dataset": None if values["no_reference"] else values["reference_dataset"],
                 "reference_config": None if values["no_reference"] else values["reference_config"],
