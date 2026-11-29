@@ -257,6 +257,59 @@ def _resolve_head_class_ids(
     )
 
 
+def _build_trace_loaders(
+    *,
+    task: str,
+    tokenizer: Any,
+    batch_size: int,
+    num_workers: int,
+    max_length: int,
+    task_cfg: dict[str, Any],
+    max_train_samples: Any,
+    max_val_samples: Any,
+    max_test_samples: Any,
+) -> tuple[NLITokenizedData, NLITokenizedData, NLITokenizedData, dict[str, Any]]:
+    """The causal-LM counterpart of ``_build_task_loaders``, for TRACE.
+
+    Returns the same container so the training loop needs no new type. The
+    repository's ``validation``/``test`` pair maps onto TRACE's ``dev``/``eval``
+    splits: ``dev`` selects the merging coefficient, ``eval`` is reported.
+    """
+
+    from ..data.trace_loaders import build_trace_task_data, build_trace_tokenized_loader
+
+    prompt_truncation = str(_get(task_cfg, "data.prompt_truncation", "left"))
+    seed = int(_get(task_cfg, "seed", 42))
+
+    def one(split: str, limit: Any, shuffle: bool) -> NLITokenizedData:
+        data = build_trace_task_data(task=task, split=split, max_samples=limit)
+        return build_trace_tokenized_loader(
+            task_data=data,
+            tokenizer=tokenizer,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            max_length=max_length,
+            shuffle=shuffle,
+            prompt_truncation=prompt_truncation,
+            seed=seed,
+        )
+
+    train_loader = one("train", max_train_samples, True)
+    val_loader = one("dev", max_val_samples, False)
+    test_loader = one("eval", max_test_samples, False)
+
+    meta = {
+        "train": train_loader.meta,
+        "validation": val_loader.meta,
+        "test": test_loader.meta,
+        "labels": [],
+        "label_texts": [],
+        "head_class_ids": [],
+        "metric": train_loader.meta.get("metric"),
+    }
+    return train_loader, val_loader, test_loader, meta
+
+
 def _build_task_loaders(
     *,
     task: str,
@@ -266,10 +319,24 @@ def _build_task_loaders(
     max_length: int,
     head_num_labels: int,
     task_cfg: dict[str, Any],
+    model_kind: str = "sequence_classification",
 ) -> tuple[NLITokenizedData, NLITokenizedData, NLITokenizedData, dict[str, Any]]:
     max_train_samples = _get(task_cfg, "data.max_train_samples", None)
     max_val_samples = _get(task_cfg, "data.max_val_samples", None)
     max_test_samples = _get(task_cfg, "data.max_test_samples", None)
+
+    if str(model_kind).strip().lower() == "causal_lm":
+        return _build_trace_loaders(
+            task=task,
+            tokenizer=tokenizer,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            max_length=max_length,
+            task_cfg=task_cfg,
+            max_train_samples=max_train_samples,
+            max_val_samples=max_val_samples,
+            max_test_samples=max_test_samples,
+        )
 
     train_data = build_nli_task_data(task=task, split="train", max_samples=max_train_samples)
     val_data = build_nli_task_data(task=task, split="validation", max_samples=max_val_samples)
@@ -526,6 +593,45 @@ def _top1(model: nn.Module, loader, device: str) -> float:
     return float(correct / max(1, total))
 
 
+@torch.no_grad()
+def _causal_neg_loss(model: nn.Module, loader, device: str) -> float:
+    """Negative mean token loss over the supervised positions.
+
+    ``_top1`` argmaxes the logits against ``labels``, which for a causal LM is
+    token accuracy over a tensor that is mostly ``-100`` -- a number, but not
+    one to select a checkpoint by. The TRACE metrics proper (ROUGE-L, SARI,
+    accuracy) need decoding and belong to the evaluation entrypoint, so the
+    in-loop score is held-out likelihood. Negated because the caller keeps the
+    epoch with the larger value.
+    """
+
+    dev = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
+    model.to(dev)
+    model.eval()
+
+    total_loss = 0.0
+    total_tokens = 0
+    for batch in loader:
+        input_ids = batch["input_ids"].to(dev, non_blocking=True)
+        attention_mask = batch.get("attention_mask", None)
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(dev, non_blocking=True)
+        labels = batch["labels"].to(dev, non_blocking=True).long()
+
+        out = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+        # Weight by supervised tokens, so batches with longer answers count for
+        # more and the mean is over tokens rather than over batches.
+        counted = int((labels != -100).sum().item())
+        if counted == 0:
+            continue
+        total_loss += float(out.loss.item()) * counted
+        total_tokens += counted
+
+    if total_tokens == 0:
+        return float("nan")
+    return -float(total_loss / total_tokens)
+
+
 def _save_peft_text_adapter(
     *,
     model: nn.Module,
@@ -600,12 +706,24 @@ def train_task(
     _set_seed(seed, deterministic=deterministic)
     forward_mode = resolve_training_forward_mode(strategy_cfg)
 
-    if build_cfg.model_kind != "sequence_classification":
-        raise ValueError("train_text currently supports backbone.model_kind='sequence_classification' only.")
+    if build_cfg.model_kind not in {"sequence_classification", "causal_lm"}:
+        raise ValueError(
+            "train_text supports backbone.model_kind in "
+            "{'sequence_classification', 'causal_lm'}."
+        )
+    # Generative tasks have no label space, no head and no top-1 accuracy, so
+    # the few places that assume those are skipped rather than generalised.
+    is_causal = build_cfg.model_kind == "causal_lm"
 
     llm = TextLM.build(build_cfg)
     model = llm.model
     tokenizer = llm.tokenizer
+    if is_causal:
+        # Nothing here generates, so a KV cache is allocated and thrown away
+        # every forward -- and the subspace parameterisation runs the forward
+        # through functional_call over a deep-copied module, where that cache
+        # is both useless and in the way.
+        model.config.use_cache = False
 
     train_loader, val_loader, test_loader, task_meta = _build_task_loaders(
         task=task,
@@ -615,15 +733,17 @@ def train_task(
         max_length=max_length,
         head_num_labels=head_num_labels,
         task_cfg=task_cfg or {},
+        model_kind=build_cfg.model_kind,
     )
-    expected_num_labels = int(len(task_meta.get("labels", [])))
-    model_num_labels = int(getattr(model.config, "num_labels", expected_num_labels))
-    if model_num_labels != expected_num_labels:
-        raise ValueError(
-            f"[{task}] model head/logits mismatch: model_num_labels={model_num_labels} "
-            f"but dataset_num_labels={expected_num_labels}. "
-            "Ensure backbone.num_labels matches the dataset label space for this task."
-        )
+    if not is_causal:
+        expected_num_labels = int(len(task_meta.get("labels", [])))
+        model_num_labels = int(getattr(model.config, "num_labels", expected_num_labels))
+        if model_num_labels != expected_num_labels:
+            raise ValueError(
+                f"[{task}] model head/logits mismatch: model_num_labels={model_num_labels} "
+                f"but dataset_num_labels={expected_num_labels}. "
+                "Ensure backbone.num_labels matches the dataset label space for this task."
+            )
 
     task_dir = out_dir / _safe_model_tag(build_cfg.model_name_or_path) / task
     _ensure_dir(task_dir)
@@ -813,8 +933,9 @@ def train_task(
                         },
                     )
 
-        val_acc = _top1(model, val_loader.loader, str(dev))
-        test_acc = _top1(model, test_loader.loader, str(dev))
+        score_fn = _causal_neg_loss if is_causal else _top1
+        val_acc = score_fn(model, val_loader.loader, str(dev))
+        test_acc = score_fn(model, test_loader.loader, str(dev))
 
         last_epoch = epoch
         last_val = float(val_acc)
@@ -990,8 +1111,10 @@ def main() -> None:
 
         model_arch = str(_get(global_cfg, "backbone.model_arch", "auto"))
         model_kind = str(_get(global_cfg, "backbone.model_kind", "sequence_classification"))
-        if model_kind != "sequence_classification":
-            raise ValueError("train_text currently requires common.backbone.model_kind='sequence_classification'.")
+        if model_kind not in {"sequence_classification", "causal_lm"}:
+            raise ValueError(
+                "common.backbone.model_kind must be 'sequence_classification' or 'causal_lm'."
+            )
 
         trust_remote_code = bool(_get(global_cfg, "backbone.trust_remote_code", False))
         use_fast_tokenizer = bool(_get(global_cfg, "backbone.use_fast_tokenizer", True))
@@ -1111,16 +1234,23 @@ def main() -> None:
             batch_size = int(_get(task_cfg, "data.batch_size", 8))
             num_workers = int(_get(task_cfg, "data.num_workers", 0))
             max_length = int(_get(task_cfg, "data.max_length", 512))
-            task_num_labels = int(len(build_nli_task_data(task=task, split="train", max_samples=1).labels))
-            cfg_head_num_labels = int(
-                _get(task_cfg, "backbone.num_labels", _get(global_cfg, "backbone.num_labels", task_num_labels))
-            )
-            if cfg_head_num_labels != task_num_labels:
-                print(
-                    f"[{task}] overriding backbone.num_labels from {cfg_head_num_labels} "
-                    f"to {task_num_labels} to match dataset labels."
+            if model_kind == "causal_lm":
+                # Generative task: no label space to size a head against, and
+                # probing one would download a split for nothing.
+                head_num_labels = 0
+            else:
+                task_num_labels = int(
+                    len(build_nli_task_data(task=task, split="train", max_samples=1).labels)
                 )
-            head_num_labels = int(task_num_labels)
+                cfg_head_num_labels = int(
+                    _get(task_cfg, "backbone.num_labels", _get(global_cfg, "backbone.num_labels", task_num_labels))
+                )
+                if cfg_head_num_labels != task_num_labels:
+                    print(
+                        f"[{task}] overriding backbone.num_labels from {cfg_head_num_labels} "
+                        f"to {task_num_labels} to match dataset labels."
+                    )
+                head_num_labels = int(task_num_labels)
 
             seed = int(_get(task_cfg, "seed", 42))
             early_stopping = bool(_get(task_cfg, "train.early_stopping", False))
@@ -1130,6 +1260,10 @@ def main() -> None:
             save_format = str(_get(task_cfg, "output.save_format", save_format_default))
             save_last_epoch = bool(_get(task_cfg, "output.save_last_epoch", save_last_epoch_default))
             extract_heads = bool(_get(task_cfg, "output.extract_heads", extract_heads_default))
+            if model_kind == "causal_lm":
+                # The LM head is pretrained and shared, so it is part of the
+                # task vector, not a per-task head to keep aside.
+                extract_heads = False
 
             if save_format not in {"full", "head", "peft"}:
                 raise ValueError(f"[{task}] output.save_format must be one of: full, head, peft")

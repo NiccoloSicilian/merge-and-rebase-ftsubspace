@@ -202,6 +202,7 @@ _CANONICAL_PATHS: dict[str, str] = {
     "wikitext": "Salesforce/wikitext",
     "imdb": "stanfordnlp/imdb",
     "ag_news": "fancyzhx/ag_news",
+    "aya_dataset": "CohereLabs/aya_dataset",
 }
 
 

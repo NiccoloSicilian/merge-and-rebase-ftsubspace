@@ -79,10 +79,27 @@ ALLOWED: dict[str, Any] = {
     # batches, so this costs the memory of the training batch, not of 128.
     "gram_batch_size": 128,
     "reference_batches": 0,
+    # `probe` differentiates r^T h(x) on the mean-pooled last hidden state,
+    # which exists because the vision reference set has a label space the task
+    # head cannot score. A decoder-only LM needs no such surrogate: its
+    # pretraining objective is self-supervised, so `lm_loss` differentiates the
+    # real next-token loss on the generic corpus. That matters beyond
+    # convenience. The probe's gradient is zero-mean, so A_ref's expectation is
+    # independent of how many samples are aggregated into one Gram term, while
+    # A_task's is not -- it is mu mu^T + Sigma/N. There is then no aggregation
+    # width at which the two sides are the same kind of object. A real loss on
+    # both sides makes both mu mu^T + Sigma/N, so the widths match by
+    # construction instead of by tuning.
+    "reference_objective": "probe",
     "reference_dataset": "wikitext",
     "reference_config": "wikitext-103-raw-v1",
     "reference_split": "train",
     "reference_size": 4096,
+    # Optional, and only honoured by a corpus that carries a language column.
+    # Left empty the reference spans every language the corpus has, which is
+    # what "generic" means; narrowing it to the tasks' own languages is a
+    # defensible alternative but a different reference set, so it is explicit.
+    "reference_languages": (),
     "max_length": 128,
     "one_sided": False,
     "no_reference": False,
@@ -127,10 +144,19 @@ def validate(settings: dict[str, Any] | None) -> dict[str, Any]:
     out["head_warmup_lr"] = float(out["head_warmup_lr"])
     out["reference_batches"] = int(out["reference_batches"])
     out["reference_size"] = int(out["reference_size"])
+    languages = out["reference_languages"]
+    if isinstance(languages, str):
+        languages = [part.strip() for part in languages.split(",") if part.strip()]
+    out["reference_languages"] = tuple(languages or ())
     out["max_length"] = int(out["max_length"])
     out["one_sided"] = bool(out["one_sided"])
     out["no_reference"] = bool(out["no_reference"])
     out["rebuild"] = bool(out["rebuild"])
+    out["reference_objective"] = str(out["reference_objective"]).strip().lower()
+    if out["reference_objective"] not in {"probe", "lm_loss"}:
+        raise ValueError(
+            "strategy.params.subspace.reference_objective must be 'probe' or 'lm_loss'"
+        )
     return out
 
 
@@ -261,6 +287,32 @@ def reference_objective(model: nn.Module, batch: dict[str, Any], device, generat
     return (pooled.float() * probe).sum()
 
 
+def causal_reference_objective(model: nn.Module, batch: dict[str, Any], device, generator=None):
+    """The model's own next-token loss on the generic corpus.
+
+    No probe and no random direction, so nothing here is a Hutchinson estimate:
+    ``A_ref`` becomes the Gram of a real loss gradient, the same kind of object
+    as ``A_task``. Padding is excluded from the targets, since a pad token's
+    loss is not generic text modelling.
+    """
+
+    del generator
+    kwargs = _forward_kwargs(batch, device)
+    supplied = batch.get("labels")
+    if supplied is not None:
+        # An instruction corpus supervises its response only, exactly as the
+        # task does. Deriving labels from input_ids here instead would make the
+        # reference a plain continuation objective and reintroduce the mismatch
+        # the instruction corpus exists to remove.
+        labels = supplied.to(kwargs["input_ids"].device, non_blocking=True).long()
+    else:
+        labels = kwargs["input_ids"].clone()
+        mask = kwargs.get("attention_mask")
+        if mask is not None:
+            labels = labels.masked_fill(mask == 0, -100)
+    return model(**kwargs, labels=labels).loss
+
+
 def _label_count(model: nn.Module) -> int:
     """Classes the head emits, for the chance-level reference in the log."""
 
@@ -341,6 +393,122 @@ def warm_up_head(
 # ── the reference corpus ───────────────────────────────────────────────────
 
 
+# Prompt/response column pairs, most specific first. `inputs`/`targets` is the
+# Aya layout; the rest cover the common instruction-tuning schemas.
+_INSTRUCTION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("inputs", "targets"),
+    ("prompt", "answer"),
+    ("prompt", "completion"),
+    ("instruction", "response"),
+    ("question", "answer"),
+    ("input", "output"),
+)
+
+_LANGUAGE_COLUMNS: tuple[str, ...] = ("language", "language_code", "lang")
+
+
+def _instruction_reference_loader(
+    *,
+    data: Any,
+    name: str,
+    split: str,
+    pair: tuple[str, str],
+    settings: dict[str, Any],
+    tokenizer: Any,
+    batch_size: int,
+    seed: int,
+    log: Callable[[str], None],
+):
+    """A reference corpus of generic instructions, supervised on the response.
+
+    This is the branch that matters for an instruction-tuned backbone. A
+    continuation corpus such as wikitext never exercises the prompt/response
+    mode, so everything the experts share -- instruction following, answer
+    formatting, chat structure -- is absent from ``A_ref``, is therefore never
+    suppressed, and is therefore selected. Every expert would then choose the
+    same shared subspace, which is the interference the method exists to avoid.
+
+    Rows are encoded through the task's own ``encode_prompt_response``, so the
+    supervision placement and the truncation rule are identical on both sides
+    by construction rather than by agreement.
+    """
+
+    from ..data.trace_loaders import encode_prompt_response
+
+    prompt_key, response_key = pair
+    languages = tuple(settings.get("reference_languages") or ())
+    if languages:
+        column = next((c for c in _LANGUAGE_COLUMNS if c in data.column_names), None)
+        if column is None:
+            raise RuntimeError(
+                f"reference_languages was set but {name} has no language column; "
+                f"found {sorted(data.column_names)}"
+            )
+        wanted = {str(value).strip().lower() for value in languages}
+        before = len(data)
+        data = data.filter(lambda row: str(row[column]).strip().lower() in wanted)
+        log(f"reference corpus {name}: {len(data)}/{before} rows in {sorted(wanted)}")
+        if len(data) == 0:
+            raise RuntimeError(
+                f"reference_languages {sorted(wanted)} matched no rows of {name}"
+            )
+
+    limit = int(settings["reference_size"])
+    if limit and limit < len(data):
+        data = data.shuffle(seed=seed).select(range(limit))
+
+    max_length = int(settings["max_length"])
+    features: list[dict[str, list[int]]] = []
+    for prompt, response in zip(data[prompt_key], data[response_key], strict=False):
+        if not isinstance(prompt, str) or not isinstance(response, str):
+            continue
+        if not prompt.strip() or not response.strip():
+            continue
+        encoded = encode_prompt_response(
+            prompt=prompt, answer=response, tokenizer=tokenizer,
+            max_length=max_length, prompt_truncation="left",
+        )
+        if encoded is not None:
+            features.append(encoded)
+    if not features:
+        raise RuntimeError(f"{name} yielded no usable instruction rows")
+    log(
+        f"reference corpus {name} ({prompt_key}/{response_key}): {len(features)} "
+        f"rows from split {split!r}, response-supervised"
+    )
+
+    pad_id = tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = tokenizer.eos_token_id
+    if pad_id is None:
+        raise RuntimeError("the tokenizer has neither a pad nor an eos token")
+
+    class _Corpus(torch.utils.data.Dataset):
+        def __len__(self) -> int:
+            return len(features)
+
+        def __getitem__(self, index: int) -> dict[str, list[int]]:
+            return features[index]
+
+    def collate(rows: list[dict[str, list[int]]]) -> dict[str, torch.Tensor]:
+        width = max(len(row["input_ids"]) for row in rows)
+        input_ids = torch.full((len(rows), width), int(pad_id), dtype=torch.long)
+        labels = torch.full((len(rows), width), -100, dtype=torch.long)
+        attention = torch.zeros((len(rows), width), dtype=torch.long)
+        for index, row in enumerate(rows):
+            length = len(row["input_ids"])
+            input_ids[index, :length] = torch.tensor(row["input_ids"], dtype=torch.long)
+            labels[index, :length] = torch.tensor(row["labels"], dtype=torch.long)
+            attention[index, :length] = 1
+        return {"input_ids": input_ids, "attention_mask": attention, "labels": labels}
+
+    return torch.utils.data.DataLoader(
+        _Corpus(), batch_size=batch_size, shuffle=True, num_workers=0,
+        collate_fn=collate, drop_last=True,
+        generator=torch.Generator().manual_seed(seed + 1),
+    )
+
+
 def reference_loader(
     settings: dict[str, Any],
     tokenizer: Any,
@@ -378,6 +546,21 @@ def reference_loader(
         raise RuntimeError(
             "could not load the reference corpus. Tried:\n  " + "\n  ".join(errors)
         )
+
+    pair = next(
+        (
+            (prompt_key, response_key)
+            for prompt_key, response_key in _INSTRUCTION_COLUMNS
+            if prompt_key in data.column_names and response_key in data.column_names
+        ),
+        None,
+    )
+    if pair is not None:
+        return _instruction_reference_loader(
+            data=data, name=name, split=split, pair=pair, settings=settings,
+            tokenizer=tokenizer, batch_size=batch_size, seed=seed, log=log,
+        )
+
     column = next(
         (c for c in ("text", "sentence", "content", "document") if c in data.column_names),
         None,
@@ -472,7 +655,13 @@ def prepare(
         batches=values["batches"],
         reference_datasets=(
             () if values["no_reference"]
-            else (f"{values['reference_dataset']}/{values['reference_config']}",)
+            else (
+                f"{values['reference_dataset']}/{values['reference_config']}"
+                # Appended only for a non-default objective, so the keys of the
+                # probe runs already cached on disk are unchanged.
+                + ("" if values["reference_objective"] == "probe"
+                   else f":{values['reference_objective']}"),
+            )
         ),
         seed=seed,
         gram_batch_size=values["gram_batch_size"],
@@ -534,19 +723,35 @@ def prepare(
             reference_outputs = {n: torch.eye(p.shape[0], device=device) for n, p in matrices}
             reference_batches = 0
         else:
-            reference_batches *= micro
+            use_lm_loss = values["reference_objective"] == "lm_loss"
+            if use_lm_loss:
+                # A real loss on both sides, so both Grams are mu mu^T +
+                # Sigma/N: the width is matched to the task's rather than
+                # dropped to one, because here it is a property of the
+                # estimand and not only of the estimator's variance.
+                objective = causal_reference_objective
+                reference_micro = micro
+            else:
+                # The probe is zero-mean, so width changes only the variance.
+                # One loader batch per Gram term keeps the fewest cross terms
+                # sum_{i != j} g_i^T g_j, which are noise here.
+                objective = reference_objective
+                reference_micro = 1
+                reference_batches *= micro
             loader = reference_loader(values, tokenizer, batch_size, seed, log)
             log(
-                f"reference gradients: {reference_batches} Gram terms of "
-                f"{batch_size} samples (micro_batches=1) = "
-                f"{reference_batches * batch_size} samples"
+                f"reference gradients ({values['reference_objective']}): "
+                f"{reference_batches} Gram terms of "
+                f"{reference_micro * batch_size} samples "
+                f"({reference_micro} x {batch_size} accumulated) = "
+                f"{reference_batches * reference_micro * batch_size} samples"
             )
             generator = torch.Generator(device=device).manual_seed(seed + 2)
             reference_inputs, reference_outputs, reference_batches = sb.accumulate_grams(
                 model=model, matrices=matrices, loader=loader,
                 batches=reference_batches, kind="reference", device=device,
-                generator=generator, log=log, objective=reference_objective,
-                micro_batches=1,
+                generator=generator, log=log, objective=objective,
+                micro_batches=reference_micro,
             )
 
         if not values["no_reference"]:
@@ -586,6 +791,8 @@ def prepare(
                 "reference_dataset": None if values["no_reference"] else values["reference_dataset"],
                 "reference_config": None if values["no_reference"] else values["reference_config"],
                 "probe": "mean-pooled last hidden state",
+                "reference_objective": values["reference_objective"],
+                "reference_languages": list(values["reference_languages"]),
                 "batch_size": batch_size, "seed": seed,
                 "matrices": [n for n, _ in matrices],
             },
@@ -629,6 +836,7 @@ def prepare(
         "subspace_delta": values["delta"],
         "subspace_one_sided": values["one_sided"],
         "subspace_no_reference": values["no_reference"],
+        "subspace_reference_objective": values["reference_objective"],
         "subspace_gram_batch_size": values["gram_batch_size"],
         "subspace_head_warmup_steps": values["head_warmup_steps"],
         "subspace_cores": int(sum(c.numel() for c in cores)),
