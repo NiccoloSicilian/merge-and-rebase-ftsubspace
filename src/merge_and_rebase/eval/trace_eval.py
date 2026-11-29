@@ -68,6 +68,25 @@ def _load_state_dict(path: Path) -> dict[str, torch.Tensor]:
     return state
 
 
+def _expert_path(experts: Path, task: str, checkpoint_name: str) -> Path | None:
+    """Where this task's checkpoint actually is.
+
+    `train_text` lower-cases the task it is given -- `--tasks scienceqa` -- and
+    names the output directory with it, while the canonical spelling here is
+    `ScienceQA`. Resolving only the canonical name finds nothing and silently
+    falls back to the base model, which scores a number that looks like a
+    result and is not one.
+    """
+
+    for name in dict.fromkeys(
+        (task, task.lower(), task.replace("-", "_"), task.lower().replace("-", "_"))
+    ):
+        candidate = experts / name / checkpoint_name
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def _task_vector(base: dict[str, torch.Tensor], tuned: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return {
         key: (tuned[key].float() - value.float())
@@ -111,13 +130,17 @@ def build_model(
         return model.to(device).eval(), tokenizer, {}
 
     found = {
-        task: experts / task / checkpoint_name
+        task: path
         for task in tasks
-        if (experts / task / checkpoint_name).exists()
+        if (path := _expert_path(experts, task, checkpoint_name)) is not None
     }
     missing = [task for task in tasks if task not in found]
     if missing:
-        log(f"no checkpoint for {missing}; the base model is used for those")
+        log(
+            f"WARNING: no {checkpoint_name} under {experts} for {missing}; "
+            f"the PRETRAINED model is scored for those tasks -- that is a "
+            f"baseline number, not an expert one"
+        )
     if not found:
         return model.to(device).eval(), tokenizer, {}
 
