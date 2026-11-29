@@ -69,7 +69,10 @@ common:
     # The optimizer sees the same batch either way, and `gram_batch_size: 128`
     # still yields 3840 Gram samples -- micro just goes 16 -> 32.
     batch_size: 4
-    num_workers: 4
+    # The cluster allocates 5 CPUs; the collate only pads pre-encoded
+    # rows, so two workers are plenty and the rest stay available to
+    # BLAS, which is what the fp64 eigh stage is bound by.
+    num_workers: 2
     max_length: 512
     # TRACE prompts run to 10k characters on MeetingBank. Trimming the prompt
     # from the left keeps the instruction and the question, which sit at its
