@@ -313,6 +313,87 @@ def causal_reference_objective(model: nn.Module, batch: dict[str, Any], device, 
     return model(**kwargs, labels=labels).loss
 
 
+def seq2seq_lm_twin(model: nn.Module) -> nn.Module:
+    """A conditional-generation view of a sequence-classification T5.
+
+    ``T5ForSequenceClassification`` has no LM head, so there is no real loss to
+    differentiate for the reference. The twin supplies one without copying any
+    weight: a ``T5ForConditionalGeneration`` is built from the same config and
+    then every one of its submodules -- shared, encoder, decoder, lm_head -- is
+    replaced by the classifier's own, so the random initialisation is never
+    used and, crucially, the Parameter *objects* are shared. That identity is
+    the whole point: ``accumulate_grams`` reads ``param.grad`` off the matrices
+    it was given, and a separate copy of the model would deposit gradients
+    somewhere nothing looks.
+    """
+
+    from transformers import T5ForConditionalGeneration
+
+    inner = getattr(model, "transformer", None)
+    if inner is None or not hasattr(inner, "encoder") or not hasattr(inner, "decoder"):
+        raise RuntimeError(
+            "expected a T5ForSequenceClassification with a .transformer holding "
+            f"an encoder and a decoder; got {type(model).__name__}"
+        )
+    twin = T5ForConditionalGeneration(model.config)
+    twin.shared = inner.shared
+    twin.encoder = inner.encoder
+    twin.decoder = inner.decoder
+    if getattr(model.config, "tie_word_embeddings", True):
+        twin.lm_head.weight = inner.shared.weight
+    twin.to(next(inner.parameters()).device)
+
+    shared_ids = {id(p) for p in inner.parameters()}
+    owned = [n for n, p in twin.named_parameters() if id(p) not in shared_ids]
+    if owned:
+        raise RuntimeError(
+            f"the twin still owns parameters the classifier does not: {owned[:5]}. "
+            "Their gradients would be discarded."
+        )
+    return twin
+
+
+def seq2seq_reference_objective(twin: nn.Module):
+    """``objective(model, batch, device, generator)`` over the LM twin.
+
+    A prefix split rather than T5's span corruption: the encoder reads the
+    first half of the passage and the decoder predicts the second. It is a
+    real loss with a non-zero-mean gradient, which is the property that
+    matters here, and it drives the decoder -- probing only the encoder would
+    leave every decoder matrix with no denominator at all.
+
+    One honest limit. On a decoder-only backbone the reference and the task are
+    the same objective, so the two Grams are the same kind of object outright.
+    Here the task is a three-way classification through a trained head while
+    the reference is generation, so this removes the zero-mean/width asymmetry
+    of the probe without making the two modes identical.
+    """
+
+    def objective(model, batch, device, generator=None):
+        del model, generator
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        mask = batch.get("attention_mask")
+        if mask is not None:
+            mask = mask.to(device, non_blocking=True)
+        width = input_ids.shape[1]
+        cut = max(1, width // 2)
+        source, target = input_ids[:, :cut], input_ids[:, cut:]
+        if target.shape[1] == 0:
+            raise RuntimeError(
+                "the reference sequences are too short to split into a prefix "
+                "and a continuation; raise max_length"
+            )
+        labels = target.clone()
+        if mask is not None:
+            labels = labels.masked_fill(mask[:, cut:] == 0, -100)
+            mask = mask[:, :cut]
+        if bool((labels != -100).sum() == 0):
+            raise RuntimeError("a reference batch had no supervised target token")
+        return twin(input_ids=source, attention_mask=mask, labels=labels).loss
+
+    return objective
+
+
 def _label_count(model: nn.Module) -> int:
     """Classes the head emits, for the chance-level reference in the log."""
 
@@ -724,7 +805,14 @@ def prepare(
             reference_batches = 0
         else:
             use_lm_loss = values["reference_objective"] == "lm_loss"
-            if use_lm_loss:
+            if use_lm_loss and bool(getattr(model.config, "is_encoder_decoder", False)):
+                # No LM head on a sequence-classification T5; borrow one that
+                # shares the very same parameters.
+                twin = seq2seq_lm_twin(model)
+                log("lm_loss: prefix-LM through a weight-sharing T5ForConditionalGeneration")
+                objective = seq2seq_reference_objective(twin)
+                reference_micro = micro
+            elif use_lm_loss:
                 # A real loss on both sides, so both Grams are mu mu^T +
                 # Sigma/N: the width is matched to the task's rather than
                 # dropped to one, because here it is a property of the
