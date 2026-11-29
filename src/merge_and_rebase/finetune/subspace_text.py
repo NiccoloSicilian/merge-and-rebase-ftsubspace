@@ -783,10 +783,12 @@ def prepare(
             f"task gradients: {values['batches']} Gram terms of {effective} "
             f"samples ({micro} x {batch_size} accumulated) = {samples} samples"
         )
+        need_outputs = not values["one_sided"]
         task_inputs, task_outputs, seen = sb.accumulate_grams(
             model=model, matrices=matrices, loader=train_loader,
             batches=values["batches"], kind="task", device=device, log=log,
             objective=task_objective, micro_batches=micro,
+            need_outputs=need_outputs,
         )
         dead = [n for n, _ in matrices if float(torch.diagonal(task_inputs[n]).sum()) <= 0]
         if dead:
@@ -801,7 +803,10 @@ def prepare(
         if values["no_reference"]:
             log("no_reference: the denominator is the identity")
             reference_inputs = {n: torch.eye(p.shape[1], device=device) for n, p in matrices}
-            reference_outputs = {n: torch.eye(p.shape[0], device=device) for n, p in matrices}
+            reference_outputs = (
+                {n: torch.eye(p.shape[0], device=device) for n, p in matrices}
+                if need_outputs else {}
+            )
             reference_batches = 0
         else:
             use_lm_loss = values["reference_objective"] == "lm_loss"
@@ -839,7 +844,7 @@ def prepare(
                 model=model, matrices=matrices, loader=loader,
                 batches=reference_batches, kind="reference", device=device,
                 generator=generator, log=log, objective=objective,
-                micro_batches=reference_micro,
+                micro_batches=reference_micro, need_outputs=need_outputs,
             )
 
         if not values["no_reference"]:

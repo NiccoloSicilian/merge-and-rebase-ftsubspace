@@ -177,6 +177,7 @@ def accumulate_grams(
     log: Callable[[str], None] | None = None,
     objective: Callable[..., torch.Tensor] | None = None,
     micro_batches: int = 1,
+    need_outputs: bool = True,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], int]:
     """``E[G^T G]`` and ``E[G G^T]`` over ``batches`` aggregated-batch gradients.
 
@@ -209,6 +210,9 @@ def accumulate_grams(
     scale is not corrected here because the reference probe sums instead of
     averaging, so no single correction is right for both.
 
+    ``need_outputs=False`` skips ``E[G G^T]`` entirely, for a ``one_sided``
+    run that will never look at it.
+
     ``kind='task'``      : the task's own cross entropy.
     ``kind='reference'`` : ``r^T f(x)`` with a fresh random ``r`` per batch.
     Label-free, so the reference set needs no usable label space, and averaging
@@ -227,10 +231,19 @@ def accumulate_grams(
         name: torch.zeros(param.shape[1], param.shape[1], device=device, dtype=torch.float32)
         for name, param in matrices
     }
-    outputs = {
-        name: torch.zeros(param.shape[0], param.shape[0], device=device, dtype=torch.float32)
-        for name, param in matrices
-    }
+    # ``one_sided`` reads only the input Grams, and on a wide MLP the output
+    # side is the expensive half: on Llama-3.2-1B the gate and up projections
+    # carry an 8192x8192 output Gram each, 8.8 GB over the stack that nothing
+    # would ever index. Allocating them regardless is what turned a one-sided
+    # run into an out-of-memory on a 24 GB card.
+    outputs = (
+        {
+            name: torch.zeros(param.shape[0], param.shape[0], device=device, dtype=torch.float32)
+            for name, param in matrices
+        }
+        if need_outputs
+        else {}
+    )
     was_training = model.training
     model.eval()
     iterator = iter(loader)
@@ -268,7 +281,8 @@ def accumulate_grams(
                     continue
                 gradient = param.grad.float()
                 inputs[name] += gradient.T @ gradient
-                outputs[name] += gradient @ gradient.T
+                if need_outputs:
+                    outputs[name] += gradient @ gradient.T
         seen += 1
         if log is not None and (index + 1) % 10 == 0:
             log(f"{kind} statistics: {index + 1}/{batches} batches")
@@ -282,7 +296,8 @@ def accumulate_grams(
     clear_runtime_feature_cache(model)
     for name in inputs:
         inputs[name] /= max(seen, 1)
-        outputs[name] /= max(seen, 1)
+        if need_outputs:
+            outputs[name] /= max(seen, 1)
     return inputs, outputs, seen
 
 
