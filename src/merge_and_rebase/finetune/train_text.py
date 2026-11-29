@@ -842,7 +842,10 @@ def train_task(
         else:
             raise ValueError("kind must be 'best_ep' or 'last_ep'")
 
-        head_payload = _extract_task_head(model)
+        # A causal LM has no per-task head: its LM head is pretrained, shared,
+        # and part of the task vector. `save_format: head` is meaningless there
+        # and is rejected earlier, so an empty payload is the honest answer.
+        head_payload = {} if is_causal else _extract_task_head(model)
 
         if save_format == "full":
             payload["state_dict"] = _materialized_state_dict(model)
@@ -1273,6 +1276,12 @@ def main() -> None:
 
             if save_format not in {"full", "head", "peft"}:
                 raise ValueError(f"[{task}] output.save_format must be one of: full, head, peft")
+            if model_kind == "causal_lm" and save_format == "head":
+                raise ValueError(
+                    f"[{task}] output.save_format='head' is meaningless for a causal LM: "
+                    "its LM head is pretrained and shared, so it belongs in the task "
+                    "vector, not in a per-task head file. Use 'full'."
+                )
             if save_format == "peft" and strategy != "peft_lora":
                 raise ValueError(f"[{task}] save_format='peft' requires strategy.name='peft_lora'.")
 

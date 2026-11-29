@@ -63,8 +63,12 @@ common:
     use_fast_tokenizer: true
 
   data:
-    # The paper's batch size 8, max length 512, dynamic padding.
-    batch_size: 8
+    # The paper's effective batch is 8; it is reached as 4 x 2 because the
+    # statistics stage holds a 5.5 GB Gram set beside the model and the
+    # activations of a batch of 8 at 512 tokens in fp32 do not fit next to it.
+    # The optimizer sees the same batch either way, and `gram_batch_size: 128`
+    # still yields 3840 Gram samples -- micro just goes 16 -> 32.
+    batch_size: 4
     num_workers: 4
     max_length: 512
     # TRACE prompts run to 10k characters on MeetingBank. Trimming the prompt
@@ -89,7 +93,7 @@ common:
     # The paper's value, kept so the only difference from the FT control is the
     # hypothesis space.
     weight_decay: 1.0e-3
-    accumulate_grad_batches: 1
+    accumulate_grad_batches: 2
     lr_scheduler:
       name: constant
       warmup_steps: 0
