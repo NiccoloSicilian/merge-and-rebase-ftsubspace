@@ -85,14 +85,14 @@ common:
     epochs: 3
     optimizer:
       name: adamw
-    # The FT control uses the paper's 2e-5. AdamW moves each coordinate by
-    # about the learning rate regardless of gradient scale, so ||Delta|| grows
-    # like lr*sqrt(#parameters); a 2048x2048 matrix carries 4.2M weights
-    # against a 64x64 core's 4096, a ratio of ~1000, so matching the delta
-    # scale of a full fine-tune would want roughly sqrt(1000) ~ 32x the rate.
-    # 2e-4 is deliberately short of that 6e-4: this is the first knob to sweep
-    # if the experts underfit.
-    lr: 2.0e-4
+    # SMAT's rate, unmodified. The x10 that was here came from the two-sided
+    # core count -- 64x64 per matrix, 0.46M trainable -- where ||Delta|| ~
+    # lr*sqrt(#parameters) argues for a much larger rate. One-sided trains
+    # m x 64 per matrix, 24.1M parameters, 52x more, and at 2e-4 the training
+    # loss collapsed to 0.02 by the second epoch while held-out likelihood
+    # degraded from the first. The rate is a property of the arm, not of the
+    # method: a two-sided run wants roughly 1e-3 and must not inherit this.
+    lr: 2.0e-5
     # The paper's value, kept so the only difference from the FT control is the
     # hypothesis space.
     weight_decay: 1.0e-3
