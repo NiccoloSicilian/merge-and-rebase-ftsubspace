@@ -128,8 +128,13 @@ common:
         # mu mu^T + Sigma/N, and the reference inherits the task's width
         # automatically.
         reference_objective: lm_loss
-        # 0 = same as `batches`, so 30 x 128 = 3840 samples on each side.
-        reference_batches: 0
+        # 256 x 128 = 32768 samples, which clears the 4 x width threshold for
+        # the 8192-wide down_proj Grams (p/n = 0.25 instead of 2.13). The task
+        # side is stuck at 30 x 128 because a TRACE split is only ~4800 rows,
+        # but the reference is not: Aya has 202k, and this is the side whose
+        # SMALL eigenvalues the criterion reads, so it is where the samples buy
+        # something. Costs ~25 min per task.
+        reference_batches: 256
         # A generic INSTRUCTION corpus, not a continuation corpus, and not one
         # of the seven tasks. This is the single most consequential choice in
         # the block.
@@ -155,7 +160,7 @@ common:
         # encoder, so both Grams see the same supervision placement and the
         # same truncation rule. 16384 rows covers the 3840 samples without
         # reuse after empty rows are dropped.
-        reference_size: 16384
+        reference_size: 65536
         # Empty = every language Aya has, which is what "generic" means.
         # Narrowing to [english, chinese, german] is a defensible alternative
         # but a different reference set, so it has to be asked for.

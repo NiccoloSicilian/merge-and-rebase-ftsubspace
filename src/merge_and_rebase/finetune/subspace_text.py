@@ -770,15 +770,28 @@ def prepare(
         effective = micro * batch_size
         samples = values["batches"] * effective
         width = max(max(p.shape) for _, p in matrices)
-        if samples < 4 * width:
-            spread = (width / samples) ** 0.5
-            log(
-                f"WARNING: {samples} samples for Grams up to {width}x{width}, so "
-                f"p/n = {width / samples:.2f} and the spectrum's sampling spread "
-                f"is around {100 * spread:.0f}%. delta={values['delta']:g} shrinks "
-                f"by {100 * values['delta'] / (1 + values['delta']):.0f}%; below "
-                f"the spread the top-k selects noise. Raise batches or delta."
-            )
+        # Both sides, separately. The criterion reads A_task's top -- which its
+        # mean determines well -- but A_ref's bottom, so an under-sampled
+        # denominator is the one that actually bends the selection. Reporting
+        # only the task budget hid that the reference ran on the same 30 terms.
+        reference_samples = (
+            0 if values["no_reference"]
+            else (values["reference_batches"] or values["batches"]) * effective
+        )
+        for label, n in (("task", samples), ("reference", reference_samples)):
+            if n and n < 4 * width:
+                log(
+                    f"WARNING: {label} Grams estimated from {n} samples for widths "
+                    f"up to {width}x{width}, so p/n = {width / n:.2f} and the "
+                    f"spectrum's sampling spread is around {100 * (width / n) ** 0.5:.0f}%. "
+                    f"delta={values['delta']:g} shrinks by "
+                    f"{100 * values['delta'] / (1 + values['delta']):.0f}%."
+                    + (
+                        " The task split caps this; it cannot be raised much."
+                        if label == "task"
+                        else " Raise reference_batches (and reference_size with it)."
+                    )
+                )
         log(
             f"task gradients: {values['batches']} Gram terms of {effective} "
             f"samples ({micro} x {batch_size} accumulated) = {samples} samples"
