@@ -1198,7 +1198,13 @@ def main() -> None:
 
         for task in tasks:
             task = str(task).strip().lower()
-            if task not in NLI_TASKS:
+            if model_kind == "causal_lm":
+                # Generative suite: validate against TRACE, and fail here with
+                # its names rather than inside the loader.
+                from ..data.trace_loaders import canonical_task
+
+                canonical_task(task)
+            elif task not in NLI_TASKS:
                 raise ValueError(f"Unknown task '{task}'. Supported: {list(NLI_TASKS)}")
 
             task_cfg = deepcopy(common)
