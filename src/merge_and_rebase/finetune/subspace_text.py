@@ -790,6 +790,15 @@ def prepare(
             objective=task_objective, micro_batches=micro,
             need_outputs=need_outputs,
         )
+        # Off the GPU before the reference pass runs. `top_directions` casts to
+        # fp64 on CPU regardless, so these never needed device memory past the
+        # accumulation -- and holding both sets at once is what leaves too
+        # little for the reference pass's own activations.
+        task_inputs = {n: v.cpu() for n, v in task_inputs.items()}
+        task_outputs = {n: v.cpu() for n, v in task_outputs.items()}
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         dead = [n for n, _ in matrices if float(torch.diagonal(task_inputs[n]).sum()) <= 0]
         if dead:
             raise RuntimeError(
@@ -861,6 +870,11 @@ def prepare(
                     f"reference probe, so they have no denominator: {blind[:8]}. "
                     f"The probe must depend on every matrix in the subspace."
                 )
+
+        reference_inputs = {n: v.cpu() for n, v in reference_inputs.items()}
+        reference_outputs = {n: v.cpu() for n, v in reference_outputs.items()}
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         log("solving the eigenproblems (fp64, on CPU)")
         bases, report = sb.solve_bases(
