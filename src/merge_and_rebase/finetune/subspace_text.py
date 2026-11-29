@@ -909,7 +909,10 @@ def prepare(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    before = {n: p.detach().clone() for n, p in matrices}
+    # On CPU: this is only read once, for the drift check below, and on a 1B
+    # backbone a GPU-side copy of all 112 matrices is 4.4 GB competing with the
+    # parameterisation that is about to be built.
+    before = {n: p.detach().to("cpu").clone() for n, p in matrices}
     for _, p in model.named_parameters():
         p.requires_grad_(False)
     named = list(model.named_parameters())
@@ -925,7 +928,7 @@ def prepare(
 
     current = model._current_param_map()
     drift = max(
-        float((current[n].detach().to(w.device) - w).abs().max()) for n, w in before.items()
+        float((current[n].detach().to("cpu") - w).abs().max()) for n, w in before.items()
     )
     log(
         f"{sum(c.numel() for c in cores)} core parameters, "

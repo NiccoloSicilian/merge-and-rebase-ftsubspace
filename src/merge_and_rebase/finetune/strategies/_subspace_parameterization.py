@@ -159,8 +159,12 @@ def bind_subspace_parameterization(
         raise RuntimeError("the subspace parameterisation received no bases")
 
     target_names = set(bases)
+    # No clone. These parameters are frozen here and never enter an optimizer,
+    # so the module's own tensors stay at W_0 for the life of the run, and a
+    # second copy is 4.4 GB on a 1B backbone. `_materialized_param_map` only
+    # ever reads them.
     base_params = {
-        name: param.detach().to(device=device).clone()
+        name: param.detach()
         for name, param in named_params
         if name in target_names
     }
@@ -202,6 +206,11 @@ def bind_subspace_parameterization(
 
     clear_runtime_feature_cache(model)
     ref_model = deepcopy(model).to(device)
+    # Tempting to release the copy's parameter storage here, since the map
+    # covers every name. Do not: `named_parameters` de-duplicates tied weights,
+    # so on a model that ties its output head to its embedding (Llama-3.2 does)
+    # the head is absent from the map and would be left pointing at an emptied
+    # tensor. The copy is a full model's worth of memory and it stays.
     subspace_module = _SubspaceModule(names, cores, input_bases, output_bases).to(device)
 
     def _current_param_map() -> dict[str, torch.Tensor]:
