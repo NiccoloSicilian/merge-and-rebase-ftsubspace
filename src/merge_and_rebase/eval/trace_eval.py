@@ -260,9 +260,16 @@ def main() -> None:
     if args.with_base:
         runs.append(("base", None, None))
     for alpha in alphas:
-        runs.append((
-            "experts" if alpha is None else f"alpha={alpha}", args.experts, alpha,
-        ))
+        if args.experts is None:
+            # No checkpoints to load, so this run IS the baseline whatever the
+            # other flags say. Labelling it "experts" put a header over the
+            # pretrained model's scores that read like fine-tuned ones.
+            label = "base"
+        elif alpha is None:
+            label = "experts"
+        else:
+            label = f"alpha={alpha}"
+        runs.append((label, args.experts, alpha))
 
     for label, experts, alpha in runs:
         print(f"\n=== {label} ===", flush=True)
