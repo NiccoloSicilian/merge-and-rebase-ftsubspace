@@ -226,6 +226,9 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--dtype", default="float16", choices=("float16", "float32", "bfloat16"))
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--with-base", action="store_true",
+                        help="also score the pretrained model on the same tasks, "
+                             "and report the difference")
     parser.add_argument("--out", type=Path, default=None, help="write results as JSON")
     args = parser.parse_args()
 
@@ -249,11 +252,22 @@ def main() -> None:
         "tasks": tasks, "runs": [],
     }
 
+    # (label, experts, alpha). The base run is the same code path with no
+    # experts: scoring it here rather than in a second job keeps the two
+    # numbers on the same split, the same prompts and the same decoding, which
+    # is the only way the difference between them means anything.
+    runs: list[tuple[str, Path | None, float | None]] = []
+    if args.with_base:
+        runs.append(("base", None, None))
     for alpha in alphas:
-        label = "experts" if alpha is None else f"alpha={alpha}"
+        runs.append((
+            "experts" if alpha is None else f"alpha={alpha}", args.experts, alpha,
+        ))
+
+    for label, experts, alpha in runs:
         print(f"\n=== {label} ===", flush=True)
         model, tokenizer, per_task = build_model(
-            model_name=args.model, experts=args.experts,
+            model_name=args.model, experts=experts,
             checkpoint_name=args.checkpoint_name, tasks=tasks, alpha=alpha,
             device=device, dtype=dtype,
         )
@@ -285,13 +299,31 @@ def main() -> None:
                   f"({len(data.prompts)} examples)", flush=True)
         average = mean_score(scores.values())
         print(f"  {'MEAN':<13} {'':<9} {average:6.2f}", flush=True)
-        results["runs"].append({"alpha": alpha, "scores": scores, "mean": average})
+        results["runs"].append(
+            {"label": label, "alpha": alpha, "scores": scores, "mean": average}
+        )
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    if len(results["runs"]) > 1:
-        best = max(results["runs"], key=lambda r: r["mean"])
+    scored = [r for r in results["runs"] if r["label"] != "base"]
+    base_run = next((r for r in results["runs"] if r["label"] == "base"), None)
+
+    if base_run is not None and scored:
+        # Side by side on the same rows: a task where the pretrained model is
+        # already strong says nothing about the fine-tuning, and that is only
+        # visible next to it.
+        print(f"\n{'task':<14}{'base':>8}{'tuned':>8}{'delta':>9}")
+        for task in tasks:
+            b, t = base_run["scores"].get(task), scored[0]["scores"].get(task)
+            if b is None or t is None:
+                continue
+            print(f"{task:<14}{b:>8.2f}{t:>8.2f}{t - b:>+9.2f}")
+        print(f"{'MEAN':<14}{base_run['mean']:>8.2f}{scored[0]['mean']:>8.2f}"
+              f"{scored[0]['mean'] - base_run['mean']:>+9.2f}")
+
+    if len(scored) > 1:
+        best = max(scored, key=lambda r: r["mean"])
         print(f"\nbest: alpha={best['alpha']} mean={best['mean']:.2f}")
         results["best"] = best
     if args.out:
