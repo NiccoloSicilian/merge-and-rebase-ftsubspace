@@ -87,6 +87,27 @@ def _expert_path(experts: Path, task: str, checkpoint_name: str) -> Path | None:
     return None
 
 
+def _hub_expert_state(template: str, task: str, dtype: torch.dtype) -> dict[str, torch.Tensor]:
+    """An expert published as a full model on the hub, as a state dict.
+
+    SMAT released its TRACE experts as ordinary model repos
+    (`yanggangu/Llama-3.2-1B-Instruct-{FT,SMAT}-{task}`), which makes them far
+    more useful than their printed table: scoring *their* checkpoints with
+    *this* harness removes the codebase from the comparison. A number measured
+    by a different scorer -- different ROUGE variant, different answer
+    extraction, different decoding -- is not on the same scale as ours, and the
+    only way to know by how much is to run theirs through ours.
+    """
+
+    from transformers import AutoModelForCausalLM
+
+    repo = template.format(task=task)
+    model = AutoModelForCausalLM.from_pretrained(repo, dtype=dtype)
+    state = {key: value.detach().cpu() for key, value in model.state_dict().items()}
+    del model
+    return state
+
+
 def _task_vector(base: dict[str, torch.Tensor], tuned: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return {
         key: (tuned[key].float() - value.float())
@@ -104,6 +125,7 @@ def build_model(
     alpha: float | None,
     device: torch.device,
     dtype: torch.dtype,
+    expert_template: str | None = None,
     log=print,
 ):
     """The base model, one expert, or the Task Arithmetic merge of all experts.
@@ -125,15 +147,21 @@ def build_model(
     model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype)
     model.config.use_cache = True
 
-    if experts is None:
+    if experts is None and expert_template is None:
         log("no --experts: evaluating the pretrained model")
         return model.to(device).eval(), tokenizer, {}
 
-    found = {
-        task: path
-        for task in tasks
-        if (path := _expert_path(experts, task, checkpoint_name)) is not None
-    }
+    if expert_template is not None:
+        log(f"experts from the hub: {expert_template}")
+        loader = lambda task: _hub_expert_state(expert_template, task, dtype)
+        found = {task: expert_template.format(task=task) for task in tasks}
+    else:
+        loader = lambda task: _load_state_dict(found[task])
+        found = {
+            task: path
+            for task in tasks
+            if (path := _expert_path(experts, task, checkpoint_name)) is not None
+        }
     missing = [task for task in tasks if task not in found]
     if missing:
         log(
@@ -146,12 +174,12 @@ def build_model(
 
     if alpha is None:
         log(f"per-task experts: {sorted(found)}")
-        return model.to(device).eval(), tokenizer, {t: _load_state_dict(p) for t, p in found.items()}
+        return model.to(device).eval(), tokenizer, {t: loader(t) for t in found}
 
     base_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
     merged = {key: value.float().clone() for key, value in base_state.items()}
-    for task, path in sorted(found.items()):
-        vector = _task_vector(base_state, _load_state_dict(path))
+    for task in sorted(found):
+        vector = _task_vector(base_state, loader(task))
         for key, delta in vector.items():
             merged[key] += alpha * delta
         log(f"  + {task}: {len(vector)} tensors")
@@ -219,6 +247,10 @@ def main() -> None:
     parser.add_argument("--experts", type=Path, default=None,
                         help="directory holding <task>/<checkpoint-name>")
     parser.add_argument("--checkpoint-name", default="subspace_last_ep.pt")
+    parser.add_argument("--expert-template", default=None, metavar="REPO",
+                        help="hub repo pattern with {task}, e.g. "
+                             "'yanggangu/Llama-3.2-1B-Instruct-FT-{task}'. "
+                             "Overrides --experts.")
     parser.add_argument("--tasks", default="all", help="comma-separated, or 'all'")
     parser.add_argument("--split", default="eval", choices=("eval", "dev", "train"))
     parser.add_argument("--alpha", type=float, default=None,
@@ -272,7 +304,7 @@ def main() -> None:
     if args.with_base:
         runs.append(("base", None, None))
     for alpha in alphas:
-        if args.experts is None:
+        if args.experts is None and args.expert_template is None:
             # No checkpoints to load, so this run IS the baseline whatever the
             # other flags say. Labelling it "experts" put a header over the
             # pretrained model's scores that read like fine-tuned ones.
@@ -289,6 +321,7 @@ def main() -> None:
             model_name=args.model, experts=experts,
             checkpoint_name=args.checkpoint_name, tasks=tasks, alpha=alpha,
             device=device, dtype=dtype,
+            expert_template=None if label == "base" else args.expert_template,
         )
         scores: dict[str, float] = {}
         for task in tasks:
