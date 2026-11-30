@@ -226,6 +226,12 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--dtype", default="float16", choices=("float16", "float32", "bfloat16"))
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--dump", type=int, default=0, metavar="N",
+                        help="print the first N (prompt tail, generation, gold) "
+                             "triples per task. A score far below chance is "
+                             "almost always the extractor reading nothing, not "
+                             "the model being wrong, and only the raw text says "
+                             "which.")
     parser.add_argument("--with-base", action="store_true",
                         help="also score the pretrained model on the same tasks, "
                              "and report the difference")
@@ -295,6 +301,14 @@ def main() -> None:
                     batch_size=args.batch_size, device=device,
                     temperature=args.temperature,
                 )
+                if args.dump and repeat == 0:
+                    for prompt, got, want in list(
+                        zip(data.prompts, predictions, data.answers)
+                    )[: args.dump]:
+                        print(f"    --- {task}")
+                        print(f"    prompt ...{prompt[-160:]!r}")
+                        print(f"    got     {got[:160]!r}")
+                        print(f"    gold    {want[:160]!r}")
                 repeats.append(score_task(
                     task=task, predictions=predictions,
                     golds=data.answers, prompts=data.prompts,
