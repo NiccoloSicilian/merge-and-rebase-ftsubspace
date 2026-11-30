@@ -50,19 +50,40 @@ _WORD = re.compile(r"\w+", re.UNICODE)
 # ── extraction ─────────────────────────────────────────────────────────────
 
 
+# Explicit commitments, tried in order and searched over the whole generation.
+# Mirrors the cascade SMAT's `extract_label` uses, so a model that writes
+# "the final answer is A" or the Chinese "答案是A" is credited rather than
+# scored zero -- the strict first-line-only rule scored the PRETRAINED model at
+# 0.45% on C-STANCE, below chance, because it writes prose instead of a letter.
+_LETTER_CASCADE: tuple[str, ...] = (
+    r"(?:final\s+answer|answer)\s*(?:is|:|=)\s*[\(\[]?\s*({L})\b",
+    r"(?:choose|select|option)\s*[\(\[]?\s*({L})\b",
+    r"(?:答案|选择|选项|态度|选)\s*(?:是|为|:|：)?\s*[\(\[]?\s*({L})\b",
+    r"[\(\[]\s*({L})\s*[\)\]]",
+)
+
+
 def extract_letter(text: str, allowed: Sequence[str]) -> str | None:
     """The choice a generation commits to, or None.
 
-    Reads the first line only: ScienceQA puts its reasoning on the lines after,
-    and that reasoning routinely names the other options. Within that line the
-    first standalone allowed letter wins, so ``"A"``, ``"A."``, ``"A. supports"``
-    and ``"The answer is A"`` all read as A, while ``"Antebellum"`` does not
-    read as A because the letter must stand alone.
+    The explicit forms above are unambiguous, so they are searched over the
+    whole generation. The bare-letter fallback is restricted to the first line:
+    ScienceQA's gold is ``"C\n<reasoning>"`` and that reasoning names every
+    other option, so a whole-text bare-letter search would read the wrong one.
     """
 
-    first = text.strip().splitlines()[0] if text.strip() else ""
-    upper = first.upper()
-    for match in re.finditer(r"(?<![A-Z0-9])([A-Z])(?![A-Z0-9])", upper):
+    body = text.strip()
+    if not body:
+        return None
+    letters = "".join(allowed)
+    upper = body.upper()
+    for pattern in _LETTER_CASCADE:
+        match = re.search(pattern.format(L=f"[{letters}]"), upper)
+        if match:
+            return match.group(1)
+    # Last resort: the first standalone allowed letter, first line only.
+    first = upper.splitlines()[0]
+    for match in re.finditer(r"(?<![A-Z0-9])([A-Z])(?![A-Z0-9])", first):
         if match.group(1) in allowed:
             return match.group(1)
     return None
@@ -75,10 +96,15 @@ def extract_number(text: str) -> float | None:
     treating a comma as a separator only when it groups three digits.
     """
 
-    match = _NUMBER.search(text.strip())
+    body = text.strip()
+    explicit = re.search(
+        r"(?:final\s+answer|answer|答案)\s*(?:is|:|=|是|为)?\s*(-?\d[\d.,]*)",
+        body, re.IGNORECASE,
+    )
+    match = explicit if explicit else _NUMBER.search(body)
     if match is None:
         return None
-    raw = match.group(0)
+    raw = match.group(1) if match.lastindex else match.group(0)
     if re.fullmatch(r"-?\d{1,3}(?:,\d{3})+", raw):
         raw = raw.replace(",", "")
     else:
@@ -162,6 +188,73 @@ def _lcs(a: Sequence[str], b: Sequence[str]) -> int:
     return previous[-1]
 
 
+def _lcs_hits(reference: Sequence[str], candidate: Sequence[str]) -> set[int]:
+    """Indices of ``reference`` that take part in an LCS with ``candidate``."""
+
+    if not reference or not candidate:
+        return set()
+    rows, columns = len(reference), len(candidate)
+    table = [[0] * (columns + 1) for _ in range(rows + 1)]
+    for i in range(rows - 1, -1, -1):
+        for j in range(columns - 1, -1, -1):
+            table[i][j] = (
+                table[i + 1][j + 1] + 1 if reference[i] == candidate[j]
+                else max(table[i + 1][j], table[i][j + 1])
+            )
+    hits: set[int] = set()
+    i = j = 0
+    while i < rows and j < columns:
+        if reference[i] == candidate[j]:
+            hits.add(i)
+            i, j = i + 1, j + 1
+        elif table[i + 1][j] >= table[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return hits
+
+
+def _sentences(text: str) -> list[str]:
+    """Split on sentence enders, as SMAT's ROUGE does."""
+
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text)
+    return [part for part in parts if part.strip()]
+
+
+def rouge_lsum(prediction: str, reference: str) -> float:
+    """Summary-level ROUGE-L (Lin, 2004), as 0-100.
+
+    The variant SMAT reports and the one the summarization literature means by
+    "ROUGE-L". It takes the union of the per-sentence LCS hits rather than one
+    LCS over the whole text, which forgives a summary for putting the same
+    content in a different sentence order. On a 2-4 sentence summary it scores
+    several points above plain ROUGE-L, so mixing the two across papers is not
+    a comparison.
+    """
+
+    reference_sentences = [tokenize(s) for s in _sentences(reference)]
+    candidate_sentences = [tokenize(s) for s in _sentences(prediction)]
+    reference_sentences = [s for s in reference_sentences if s]
+    candidate_sentences = [s for s in candidate_sentences if s]
+    if not reference_sentences or not candidate_sentences:
+        return 0.0
+
+    union = 0
+    for sentence in reference_sentences:
+        hits: set[int] = set()
+        for candidate in candidate_sentences:
+            hits |= _lcs_hits(sentence, candidate)
+        union += len(hits)
+    if union == 0:
+        return 0.0
+
+    reference_length = sum(len(s) for s in reference_sentences)
+    candidate_length = sum(len(s) for s in candidate_sentences)
+    precision = union / candidate_length
+    recall = union / reference_length
+    return 100.0 * 2 * precision * recall / (precision + recall)
+
+
 def rouge_l(prediction: str, reference: str) -> float:
     """LCS-based F1, as 0-100.
 
@@ -179,6 +272,21 @@ def rouge_l(prediction: str, reference: str) -> float:
     precision = common / len(predicted)
     recall = common / len(referenced)
     return 100.0 * 2 * precision * recall / (precision + recall)
+
+
+_PUNCT_13A = re.compile(r"([\u2000-\u206F\u2E00-\u2E7F\\'!\"#$%&()*+,\-./:;<=>?@\[\]^_`{|}~])")
+
+
+def tokenize_13a(text: str) -> list[str]:
+    """sacrebleu's ``13a``: punctuation split off, lowercased, whitespace split.
+
+    What SMAT's SARI uses. A ``\\w+`` split silently merges "Wort." into one
+    token and drops the period entirely, which shifts every add/keep/delete
+    count SARI is built from.
+    """
+
+    spaced = _PUNCT_13A.sub(r" \1 ", text.replace("\n", " "))
+    return spaced.lower().split()
 
 
 def _ngrams(tokens: Sequence[str], n: int) -> Counter:
@@ -203,9 +311,9 @@ def sari(source: str, prediction: str, references: Sequence[str], order: int = 4
     that some reference also kept.
     """
 
-    source_tokens = tokenize(source)
-    predicted = tokenize(prediction)
-    reference_lists = [tokenize(reference) for reference in references]
+    source_tokens = tokenize_13a(source)
+    predicted = tokenize_13a(prediction)
+    reference_lists = [tokenize_13a(reference) for reference in references]
     if not reference_lists:
         raise ValueError("SARI needs at least one reference")
 
@@ -275,7 +383,7 @@ def score_task(
         if not golds:
             return float("nan")
         return sum(
-            rouge_l(prediction, gold)
+            rouge_lsum(prediction, gold)
             for prediction, gold in zip(predictions, golds, strict=True)
         ) / len(golds)
     if metric == "sari":

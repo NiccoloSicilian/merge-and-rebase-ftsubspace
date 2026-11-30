@@ -169,3 +169,66 @@ class Dispatch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AlignedWithSmat(unittest.TestCase):
+    """The scorer must match SMAT's, or the numbers are not comparable.
+
+    Their `smat/eval/metrics.py` differs from a naive implementation in three
+    ways that each move scores by points, and a cross-paper table built on two
+    different scorers measures the scorers as much as the methods.
+    """
+
+    def test_rouge_is_summary_level(self) -> None:
+        """Lsum unions per-sentence LCS; plain ROUGE-L does not.
+
+        Reordering two sentences leaves the content identical, which a
+        summarization metric should forgive and a single global LCS does not.
+        """
+
+        a = "The council approved the contract. Funding was increased."
+        b = "Funding was increased. The council approved the contract."
+        self.assertAlmostEqual(tm.rouge_lsum(a, b), 100.0)
+        self.assertLess(tm.rouge_l(a, b), 70.0)
+
+    def test_meetingbank_dispatches_to_lsum(self) -> None:
+        a = "The council approved the contract. Funding was increased."
+        b = "Funding was increased. The council approved the contract."
+        self.assertAlmostEqual(
+            tm.score_task(task="MeetingBank", predictions=[a], golds=[b]), 100.0
+        )
+
+    def test_explicit_commitments_are_credited(self) -> None:
+        """The strict first-line rule scored the pretrained model below chance.
+
+        A model that answers in prose -- English or Chinese -- has committed to
+        a choice, and refusing to read it measures format compliance rather
+        than the task.
+        """
+
+        for text, want in (
+            ("the final answer is B", "B"),
+            ("Answer: C", "C"),
+            ("I would choose B here", "B"),
+            ("答案是C", "C"),
+            ("我认为态度是A", "A"),
+            ("(B)", "B"),
+        ):
+            self.assertEqual(tm.extract_letter(text, ("A", "B", "C")), want, text)
+
+    def test_the_bare_letter_fallback_stays_on_the_first_line(self) -> None:
+        # ScienceQA's gold is "C\n<reasoning>" and the reasoning names the
+        # other options; a whole-text bare-letter search reads the wrong one.
+        gold = "C\nChiasmus is ...\nAn oxymoron is B ..."
+        self.assertEqual(tm.extract_letter(gold, tuple("ABCDEFGH")), "C")
+
+    def test_sari_uses_13a_tokenisation(self) -> None:
+        # Punctuation is split off rather than dropped, which changes every
+        # add/keep/delete count SARI is built from.
+        self.assertEqual(
+            tm.tokenize_13a("Der Film, 2020: gut!"),
+            ["der", "film", ",", "2020", ":", "gut", "!"],
+        )
+
+    def test_numbers_may_be_announced(self) -> None:
+        self.assertAlmostEqual(tm.extract_number("the answer is 1,600 grams"), 1600.0)
