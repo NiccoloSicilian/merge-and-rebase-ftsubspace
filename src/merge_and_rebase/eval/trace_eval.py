@@ -40,16 +40,25 @@ from ..data.trace_loaders import TRACE_METRICS, TRACE_TASKS, build_trace_task_da
 from .trace_metrics import mean_score, score_task
 
 
-# Only what the metric reads. Accuracy needs the first line, so a letter task
-# needs a handful of tokens; the generative tasks need a summary's worth.
-_MAX_NEW_TOKENS: dict[str, int] = {
-    "C-STANCE": 8,
-    "FOMC": 8,
-    "ScienceQA": 16,
-    "NumGLUE-cm": 24,
-    "NumGLUE-ds": 24,
-    "MeetingBank": 256,
-    "20Minuten": 256,
+# SMAT's per-task decoding, from the TASKS dict in their experiments/trace_llm.py.
+# Matching it matters in both directions and neither is obvious:
+#
+#   ScienceQA at 100 tokens, not 16. Their extractor accepts "the final answer
+#   is X" anywhere in the generation, so a model may reason first and commit
+#   last; a 16-token budget truncates it mid-reasoning and scores a correct
+#   model wrong.
+#
+#   MeetingBank and 20Minuten at 150, not 256. ROUGE and SARI are F-measures,
+#   so over-generating against a ~70-token reference costs precision. A larger
+#   budget is not a safer default here, it is a worse score.
+_DECODING: dict[str, dict[str, float]] = {
+    "C-STANCE":    {"max_new_tokens": 20,  "temperature": 0.0},
+    "FOMC":        {"max_new_tokens": 20,  "temperature": 0.0},
+    "NumGLUE-cm":  {"max_new_tokens": 20,  "temperature": 0.0},
+    "NumGLUE-ds":  {"max_new_tokens": 20,  "temperature": 0.0},
+    "ScienceQA":   {"max_new_tokens": 100, "temperature": 0.5},
+    "MeetingBank": {"max_new_tokens": 150, "temperature": 0.7},
+    "20Minuten":   {"max_new_tokens": 150, "temperature": 0.7},
 }
 
 
@@ -261,7 +270,11 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-length", type=int, default=512)
     parser.add_argument("--repeats", type=int, default=1)
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=-1.0,
+                        help="-1 uses SMAT's per-task value (greedy for the "
+                             "letter/number tasks, 0.5 on ScienceQA, 0.7 on "
+                             "MeetingBank and 20Minuten); 0 forces greedy "
+                             "everywhere, which is reproducible but not theirs")
     parser.add_argument("--dtype", default="float16", choices=("float16", "float32", "bfloat16"))
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--dump", type=int, default=0, metavar="N",
@@ -331,14 +344,20 @@ def main() -> None:
                 )
                 model.to(device)
             data = build_trace_task_data(task=task, split=args.split, max_samples=args.limit)
-            budget = _MAX_NEW_TOKENS[task]
+            decoding = _DECODING[task]
+            budget = int(decoding["max_new_tokens"])
+            # --temperature overrides; -1 keeps SMAT's per-task value.
+            temperature = (
+                float(decoding["temperature"]) if args.temperature < 0
+                else args.temperature
+            )
             repeats = []
             for repeat in range(max(1, args.repeats)):
                 predictions = generate(
                     model=model, tokenizer=tokenizer, prompts=data.prompts,
                     max_new_tokens=budget, max_length=args.max_length,
                     batch_size=args.batch_size, device=device,
-                    temperature=args.temperature,
+                    temperature=temperature,
                 )
                 if args.dump and repeat == 0:
                     for prompt, got, want in list(
