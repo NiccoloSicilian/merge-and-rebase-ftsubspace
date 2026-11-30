@@ -184,9 +184,15 @@ def generate(
             return_tensors="pt",
             padding=True,
             truncation=True,
-            # Left truncation keeps the instruction and question, which sit at
-            # the end of a TRACE prompt, exactly as training did.
-            max_length=max(1, max_length - max_new_tokens),
+            # The full prompt budget, NOT `max_length - max_new_tokens`.
+            # Training gave the prompt `max_length - len(answer)` tokens, so on
+            # MeetingBank (median answer 70) it saw ~442 tokens of transcript;
+            # reserving the 256-token generation budget out of the same 512 left
+            # only 256 here. Since truncation is from the left, the model lost
+            # the opening of the item -- where the bill title is -- and summarised
+            # the procedural tail instead. A decoder-only model has no reason to
+            # charge generation against the prompt window anyway.
+            max_length=max(1, max_length),
         )
         encoded = {k: v.to(device) for k, v in encoded.items()}
         generated = model.generate(
